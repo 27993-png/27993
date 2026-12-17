@@ -1,0 +1,254 @@
+//**
+ * ============================================================================
+ * Google Apps Script (Code.gs)
+ * ระบบแจ้งสิ่งของหาย-เก็บได้ในโรงเรียน (School Lost & Found)
+ * ============================================================================
+ */
+8
+// ตั้งค่าฐานข้อมูลหลัก
+const CONFIG = {
+  SHEET_ID: '13FvuNOPv6XqOJEYmsN6LtCcrilpeVX4Aez9Chm5LHsc',
+  FOLDER_ID: '1HOwgoE-M9QLp5_TmsPvtXMTcA9F4ycEP',
+  SHEET_NAME: 'Items',
+  TIMEZONE: 'Asia/Bangkok'
+};
+
+// หัวตารางใน Google Sheets (13 คอลัมน์)
+const HEADERS = [
+  'id',          // คอลัมน์ 1 (A) - รหัสรายการ
+  'type',        // คอลัมน์ 2 (B) - ประเภท (lost / found)
+  'name',        // คอลัมน์ 3 (C) - ชื่อสิ่งของ
+  'category',    // คอลัมน์ 4 (D) - หมวดหมู่
+  'description', // คอลัมน์ 5 (E) - รายละเอียด
+  'location',    // คอลัมน์ 6 (F) - สถานที่
+  'date',        // คอลัมน์ 7 (G) - วันที่แจ้ง (YYYY-MM-DD)
+  'reporter',    // คอลัมน์ 8 (H) - ชื่อผู้แจ้ง
+  'contact',     // คอลัมน์ 9 (I) - ช่องทางติดต่อ
+  'imageUrl',    // คอลัมน์ 10 (J) - ลิงก์รูปภาพใน Google Drive
+  'status',      // คอลัมน์ 11 (K) - สถานะ (กำลังดำเนินการ / ส่งคืนแล้ว)
+  'note',        // คอลัมน์ 12 (L) - หมายเหตุการส่งคืน
+  'timestamp'    // คอลัมน์ 13 (M) - วันเวลาที่บันทึกระบบ
+];
+
+/**
+ * ฟังก์ชันเริ่มต้นสำหรับทดสอบสิทธิ์และสร้างหัวตาราง
+ * แนะนำให้กด "เรียกใช้ (Run)" ฟังก์ชันนี้ 1 ครั้งก่อน Deploy เพื่ออนุญาตสิทธิ์ Google Sheets และ Drive
+ */
+function setupDatabase() {
+  const sheet = getOrCreateSheet(CONFIG.SHEET_ID);
+  const folder = DriveApp.getFolderById(CONFIG.FOLDER_ID);
+  Logger.log('เชื่อมต่อ Google Sheet สำเร็จ: ' + sheet.getName());
+  Logger.log('เชื่อมต่อ Google Drive Folder สำเร็จ: ' + folder.getName());
+}
+
+/**
+ * ดึงชีตที่ต้องการ หากยังไม่มีจะสร้างแท็บใหม่พร้อมหัวตารางให้อัตโนมัติ
+ */
+function getOrCreateSheet(sheetId) {
+  const targetSheetId = sheetId || CONFIG.SHEET_ID;
+  const ss = SpreadsheetApp.openById(targetSheetId);
+  let sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+
+  if (!sheet) {
+    sheet = ss.insertSheet(CONFIG.SHEET_NAME);
+    sheet.appendRow(HEADERS);
+
+    // ตกแต่งหัวตารางให้อ่านง่าย
+    const headerRange = sheet.getRange(1, 1, 1, HEADERS.length);
+    headerRange.setFontWeight('bold');
+    headerRange.setBackground('#4f46e5');
+    headerRange.setFontColor('#ffffff');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+/**
+ * ============================================================================
+ * HTTP GET: ดึงรายการสิ่งของทั้งหมดจาก Google Sheets
+ * ============================================================================
+ */
+function doGet(e) {
+  try {
+    const params = (e && e.parameter) ? e.parameter : {};
+    const sheetId = params.sheetId || CONFIG.SHEET_ID;
+    const sheet = getOrCreateSheet(sheetId);
+
+    const rows = sheet.getDataRange().getValues();
+    if (rows.length <= 1) {
+      return createJsonResponse({ status: 'success', data: [] });
+    }
+
+    const headers = rows[0];
+    const data = [];
+
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      // ข้ามแถวว่าง
+      if (!row[0] && !row[2]) continue;
+
+      const item = {};
+      for (let j = 0; j < headers.length; j++) {
+        const key = String(headers[j]).trim();
+        let value = row[j];
+
+        // แปลงวันที่ให้เป็นรูปแบบมาตรฐาน ป้องกันปัญหา Timezone เพี้ยน
+        if (value instanceof Date) {
+          if (key === 'date') {
+            value = Utilities.formatDate(value, CONFIG.TIMEZONE, 'yyyy-MM-dd');
+          } else {
+            value = Utilities.formatDate(value, CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
+          }
+        }
+        item[key] = value;
+      }
+      data.push(item);
+    }
+
+    return createJsonResponse({ status: 'success', data: data });
+  } catch (err) {
+    return createJsonResponse({
+      status: 'error',
+      message: 'เกิดข้อผิดพลาดในการดึงข้อมูล: ' + err.toString()
+    });
+  }
+}
+
+/**
+ * ============================================================================
+ * HTTP POST: เพิ่มรายการใหม่ (พร้อมอัปโหลดรูปเข้า Drive) และอัปเดตสถานะ
+ * ============================================================================
+ */
+function doPost(e) {
+  // ใช้ LockService ป้องกันข้อมูลชนกันกรณีมีผู้ใช้งานส่งข้อมูลพร้อมกันหลายคน
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+
+    if (!e || !e.postData || !e.postData.contents) {
+      return createJsonResponse({ status: 'error', message: 'ไม่พบข้อมูลที่ส่งมา (Empty payload)' });
+    }
+
+    const payload = JSON.parse(e.postData.contents);
+    const action = payload.action || 'addItem';
+    const sheet = getOrCreateSheet(payload.sheetId || CONFIG.SHEET_ID);
+
+    // ------------------------------------------------------------------------
+    // กรณีที่ 1: เพิ่มรายการแจ้งของหาย / แจ้งเก็บได้
+    // ------------------------------------------------------------------------
+    if (action === 'addItem') {
+      let imageUrl = payload.imageUrl || '';
+
+      // หากมีการแนบรูปภาพแบบ Base64 ให้บันทึกลง Google Drive Folder
+      if (payload.imageBase64) {
+        imageUrl = saveImageToDrive(
+          payload.imageBase64,
+          payload.imageMimeType || 'image/jpeg',
+          payload.imageName || ('lostfound_' + Date.now() + '.jpg'),
+          payload.folderId || CONFIG.FOLDER_ID
+        );
+      }
+
+      const itemId = payload.id || ('LF-' + Date.now().toString().slice(-6));
+      const nowStr = Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
+
+      sheet.appendRow([
+        itemId,
+        payload.type || 'lost',
+        payload.name || '',
+        payload.category || 'อื่นๆ',
+        payload.description || '',
+        payload.location || '',
+        payload.date || Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'yyyy-MM-dd'),
+        payload.reporter || '',
+        payload.contact || '',
+        imageUrl,
+        payload.status || 'กำลังดำเนินการ',
+        payload.note || '',
+        nowStr
+      ]);
+
+      return createJsonResponse({
+        status: 'success',
+        message: 'บันทึกข้อมูลสำเร็จ',
+        id: itemId,
+        imageUrl: imageUrl
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // กรณีที่ 2: อัปเดตสถานะเป็น "ส่งคืนแล้ว"
+    // ------------------------------------------------------------------------
+    if (action === 'updateStatus') {
+      const targetId = String(payload.id || '').trim();
+      if (!targetId) {
+        return createJsonResponse({ status: 'error', message: 'ไม่ระบุรหัสรายการ (id)' });
+      }
+
+      const rows = sheet.getDataRange().getValues();
+      for (let i = 1; i < rows.length; i++) {
+        if (String(rows[i][0]).trim() === targetId) {
+          // คอลัมน์ 11 = status, คอลัมน์ 12 = note
+          sheet.getRange(i + 1, 11).setValue(payload.status || 'ส่งคืนแล้ว');
+          sheet.getRange(i + 1, 12).setValue(payload.note || '');
+          return createJsonResponse({
+            status: 'success',
+            message: 'อัปเดตสถานะเรียบร้อยแล้ว'
+          });
+        }
+      }
+
+      return createJsonResponse({ status: 'error', message: 'ไม่พบรายการที่ต้องการอัปเดต' });
+    }
+
+    // ------------------------------------------------------------------------
+    // กรณีที่ 3: ลบรายการ (สำหรับผู้ดูแลระบบ)
+    // ------------------------------------------------------------------------
+    if (action === 'deleteItem') {
+      const targetId = String(payload.id || '').trim();
+      const rows = sheet.getDataRange().getValues();
+      for (let i = 1; i < rows.length; i++) {
+        if (String(rows[i][0]).trim() === targetId) {
+          sheet.deleteRow(i + 1);
+          return createJsonResponse({ status: 'success', message: 'ลบรายการเรียบร้อยแล้ว' });
+        }
+      }
+      return createJsonResponse({ status: 'error', message: 'ไม่พบรายการที่ต้องการลบ' });
+    }
+
+    return createJsonResponse({ status: 'error', message: 'ไม่รองรับคำสั่ง action: ' + action });
+
+  } catch (err) {
+    return createJsonResponse({
+      status: 'error',
+      message: 'เกิดข้อผิดพลาดฝั่งเซิร์ฟเวอร์: ' + err.toString()
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * แปลงรูปภาพ Base64 และบันทึกลง Google Drive พร้อมเปิดสิทธิ์ดูภาพ
+ */
+function saveImageToDrive(base64Data, mimeType, fileName, folderId) {
+  const folder = DriveApp.getFolderById(folderId || CONFIG.FOLDER_ID);
+  const decoded = Utilities.base64Decode(base64Data);
+  const blob = Utilities.newBlob(decoded, mimeType, fileName);
+  const file = folder.createFile(blob);
+
+  // เปิดสิทธิ์ให้แสดงรูปภาพบนหน้าเว็บได้ทันที
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+  // ใช้ลิงก์ lh3.googleusercontent.com เพื่อให้แสดงผลในแท็ก <img> ได้เสถียรที่สุด
+  return 'https://lh3.googleusercontent.com/d/' + file.getId();
+}
+
+/**
+ * สร้าง JSON Response มาตรฐานสำหรับ Web App
+ */
+function createJsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
